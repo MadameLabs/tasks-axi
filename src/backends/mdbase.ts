@@ -7,11 +7,14 @@ import type {
   Task,
   TaskInput,
   TaskLink,
+  TaskPatch,
   TaskQuery,
+  TaskUpdateChange,
   TaskUpdateResult,
+  TransitionOpts,
 } from "../model.js";
 import type { Capabilities, Store } from "../store.js";
-import { MdbaseCli } from "./mdbase-cli.js";
+import { MdbaseCli, MdbaseError } from "./mdbase-cli.js";
 
 const ITEMS = "13-engenharia/ops/items";
 const SUMMARY = "## Summary";
@@ -245,26 +248,197 @@ export class MdbaseStore implements Store {
     this.cli.call(args);
   }
 
-  // -- changing (Task 5) -----------------------------------------------------
+  // -- changing --------------------------------------------------------------
 
-  async update(): Promise<TaskUpdateResult> {
-    throw new AxiError("update is not implemented yet", "UNSUPPORTED");
+  private require(id: string): MdbaseRecord {
+    const rec = this.find(id);
+    if (!rec) throw new AxiError(`Task "${id}" not found`, "NOT_FOUND");
+    return rec;
   }
 
-  async remove(): Promise<Task> {
-    throw new AxiError("remove is not implemented yet", "UNSUPPORTED");
+  /**
+   * Write fields and body of a note at the revision it was read at. A stale
+   * revision is read again and retried once; a second conflict is CONFLICT.
+   */
+  private write(
+    id: string,
+    change: (task: Task) => { fields: Record<string, unknown>; body?: string } | null,
+  ): Task | null {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const rec = this.require(id);
+      const next = change(this.toTask(rec));
+      if (next === null) return null;
+      const args = ["update", rec.path, "--if-revision", rec.revision];
+      args.push("--fields", JSON.stringify(next.fields));
+      if (next.body !== undefined) args.push("--body", next.body);
+      try {
+        this.cli.call(args);
+        return this.toTask(this.require(id));
+      } catch (error) {
+        if (error instanceof MdbaseError && error.mdbaseCode === "conflict" && attempt === 0) {
+          continue;
+        }
+        if (error instanceof MdbaseError && error.mdbaseCode === "conflict") {
+          throw new AxiError(
+            `Task "${id}" changed while it was being written`,
+            "CONFLICT",
+            ["Read the task again and retry"],
+          );
+        }
+        throw error;
+      }
+    }
+    throw new AxiError(`Task "${id}" could not be written`, "CONFLICT");
   }
 
-  async transition(): Promise<Task> {
-    throw new AxiError("transition is not implemented yet", "UNSUPPORTED");
+  private fieldsOf(task: Task): { fields: Record<string, unknown>; body: string } {
+    const extra: FirstmateField = { links: task.links, deps: task.deps };
+    if (task.kind !== undefined) extra.kind = task.kind;
+    if (task.repo !== undefined) extra.repo = task.repo;
+    if (task.hold !== undefined) extra.hold = task.hold;
+    if (task.priority !== undefined) extra.priority = task.priority;
+    if (task.meta !== undefined) extra.meta = task.meta;
+    if (task.created !== undefined) extra.created = task.created;
+    if (task.closed !== undefined) extra.closed = task.closed;
+    const fields: Record<string, unknown> = { title: task.title, firstmate: extra };
+    const repo = opsRepo(task.repo, this.config.org);
+    if (repo !== undefined) fields.repo = repo;
+    return { fields, body: renderBody(task.body, task.links) };
   }
 
-  async addDep(): Promise<boolean> {
-    throw new AxiError("addDep is not implemented yet", "UNSUPPORTED");
+  async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
+    const changed: TaskUpdateChange[] = [];
+    let holdChange: "set" | "clear" | undefined;
+    const written = this.write(id, (task) => {
+      changed.length = 0;
+      holdChange = undefined;
+      const mark = (field: TaskUpdateChange) => {
+        if (!changed.includes(field)) changed.push(field);
+      };
+      if (patch.title !== undefined && patch.title !== task.title) {
+        task.title = patch.title;
+        mark("title");
+      }
+      if (patch.body !== undefined && (patch.body || undefined) !== task.body) {
+        task.body = patch.body || undefined;
+        mark("body");
+      }
+      for (const line of patch.addBodyLines ?? []) {
+        const lines = task.body?.split("\n") ?? [];
+        if (line !== "" && !lines.includes(line)) {
+          task.body = task.body ? `${task.body}\n${line}` : line;
+          mark("body");
+        }
+      }
+      if (patch.repo !== undefined && patch.repo !== task.repo) {
+        task.repo = patch.repo;
+        mark("repo");
+      }
+      if (patch.kind !== undefined && patch.kind !== task.kind) {
+        task.kind = patch.kind;
+        mark("kind");
+      }
+      for (const link of patch.addLinks ?? []) {
+        if (!task.links.some((l) => l.kind === link.kind && l.url === link.url)) {
+          task.links = [...task.links, link];
+          mark("links");
+        }
+      }
+      if (patch.priority !== undefined && patch.priority !== task.priority) {
+        task.priority = patch.priority;
+        mark("priority");
+      }
+      if (patch.meta !== undefined) {
+        const meta = { ...(task.meta ?? {}), ...patch.meta };
+        if (JSON.stringify(meta) !== JSON.stringify(task.meta ?? {})) {
+          task.meta = meta;
+          mark("meta");
+        }
+      }
+      if (patch.hold !== undefined) {
+        const before = JSON.stringify(task.hold ?? null);
+        const after = JSON.stringify(patch.hold);
+        if (before !== after) {
+          if (patch.hold === null) delete task.hold;
+          else task.hold = patch.hold;
+          holdChange = patch.hold === null ? "clear" : "set";
+          mark("hold");
+        }
+      }
+      return changed.length === 0 ? null : this.fieldsOf(task);
+    });
+
+    const path = this.require(id).path;
+    if (holdChange === "set") this.tasks("set-status", path, "--status", "pausa");
+    if (holdChange === "clear") this.tasks("set-status", path, "--status", "to-do");
+    const task = written === null ? this.toTask(this.require(id)) : await this.get(id);
+    return { task: task as Task, changed: [...changed] };
   }
 
-  async removeDep(): Promise<boolean> {
-    throw new AxiError("removeDep is not implemented yet", "UNSUPPORTED");
+  async transition(id: string, to: State, opts: TransitionOpts = {}): Promise<Task> {
+    const date = opts.date ?? today();
+    this.write(id, (task) => {
+      const links = [...task.links];
+      if (opts.pr !== undefined) links.push({ kind: "pr", url: opts.pr });
+      if (opts.report !== undefined) links.push({ kind: "report", url: opts.report });
+      task.links = links;
+      if (opts.note) task.body = task.body ? `${task.body}\n${opts.note}` : opts.note;
+      if (to === "done") task.closed = date;
+      else delete task.closed;
+      if (to === "in_flight" && !task.created) task.created = date;
+      return this.fieldsOf(task);
+    });
+
+    const path = this.require(id).path;
+    if (to === "in_flight") this.tasks("start", path);
+    if (to === "done") this.tasks("stop", path, "--status", "concluido");
+    if (to === "queued") this.tasks("set-status", path, "--status", "to-do");
+    return this.toTask(this.require(id));
+  }
+
+  async remove(id: string): Promise<Task> {
+    const rec = this.require(id);
+    const task = this.toTask(rec);
+    this.tasks("stop", rec.path, "--status", "cancelado");
+    // Detach the note from firstmate (it stays in the collection as a
+    // cancelled task); written directly because the note can no longer be
+    // found by its firstmate id afterwards.
+    const fresh = this.require(id);
+    this.cli.call([
+      "update",
+      fresh.path,
+      "--if-revision",
+      fresh.revision,
+      "--fields",
+      JSON.stringify({ firstmate_id: null, firstmate_removed_id: id }),
+    ]);
+    return task;
+  }
+
+  private changeDep(id: string, dep: Dep, add: boolean): boolean {
+    const rec = this.require(id);
+    const task = this.toTask(rec);
+    const has = task.deps.some((d) => d.type === dep.type && d.id === dep.id);
+    if (has === add) return false;
+    if (dep.type === "blocked-by") {
+      const blocker = this.require(dep.id);
+      this.tasks(add ? "block" : "unblock", rec.path, "--by", blocker.path);
+    }
+    this.write(id, (current) => {
+      current.deps = add
+        ? [...current.deps, dep]
+        : current.deps.filter((d) => !(d.type === dep.type && d.id === dep.id));
+      return this.fieldsOf(current);
+    });
+    return true;
+  }
+
+  async addDep(id: string, dep: Dep): Promise<boolean> {
+    return this.changeDep(id, dep, true);
+  }
+
+  async removeDep(id: string, dep: Dep): Promise<boolean> {
+    return this.changeDep(id, dep, false);
   }
 
   async updatePublicFollowup(): Promise<Task> {

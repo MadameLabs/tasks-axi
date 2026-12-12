@@ -125,7 +125,7 @@ export class FakeMdbase {
         .filter(([, rec]) =>
           byId
             ? rec.frontmatter.firstmate_id === byId[1]
-            : rec.frontmatter.firstmate_id !== undefined,
+            : rec.frontmatter.firstmate_id != null,
         )
         .map(([path, rec]) => this.view(path, rec));
       return { complete: true, has_more: false, records };
