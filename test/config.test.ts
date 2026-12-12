@@ -175,3 +175,49 @@ describe("resolveConfig", () => {
     },
   );
 });
+
+describe("mdbase backend config", () => {
+  const MDBASE_TOML = [
+    'backend = "mdbase"',
+    "[mdbase]",
+    'root = "/base"',
+    'responsavel = "arthur"',
+    'marca = "Madame_Labs"',
+    'projeto = "frota-de-agentes-no-herdr"',
+    'org = "MadameLabs"',
+  ].join("\n");
+
+  it("resolves [mdbase] table from home config", () => {
+    mkdirSync(join(home, ".tasks-axi"), { recursive: true });
+    writeFileSync(join(home, ".tasks-axi", "config.toml"), MDBASE_TOML);
+    const cfg = resolveConfig({ cwd: dir, home, env: {} });
+    expect(cfg.backend).toBe("mdbase");
+    expect(cfg.mdbase).toEqual({
+      root: "/base",
+      responsavel: "arthur",
+      marca: "Madame_Labs",
+      projeto: "frota-de-agentes-no-herdr",
+      org: "MadameLabs",
+      bin: "mdbase",
+    });
+  });
+
+  it("TASKS_AXI_BACKEND=mdbase overrides project .tasks.toml markdown", () => {
+    mkdirSync(join(home, ".tasks-axi"), { recursive: true });
+    writeFileSync(join(home, ".tasks-axi", "config.toml"), MDBASE_TOML);
+    writeFileSync(join(dir, ".tasks.toml"), 'backend = "markdown"\n');
+    const cfg = resolveConfig({
+      cwd: dir,
+      home,
+      env: { TASKS_AXI_BACKEND: "mdbase" },
+    });
+    expect(cfg.backend).toBe("mdbase");
+    expect(cfg.mdbase?.root).toBe("/base");
+  });
+
+  it("mdbase backend without root is a config error", () => {
+    expect(() =>
+      resolveConfig({ cwd: dir, home, env: { TASKS_AXI_BACKEND: "mdbase" } }),
+    ).toThrow(/mdbase\.root/);
+  });
+});

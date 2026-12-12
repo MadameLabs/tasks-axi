@@ -23,7 +23,28 @@ export interface ResolvedConfig {
   /** Optional archive path for pruned tasks (resolved to an absolute path). */
   archivePath?: string;
   doneKeep: number;
+  /** Settings of the mdbase backend, present when `backend` is "mdbase". */
+  mdbase?: MdbaseConfig;
 }
+
+/** Where and as whom the mdbase backend writes ops notes. */
+export interface MdbaseConfig {
+  /** The mdbase collection folder (passed as `-C`). */
+  root: string;
+  /** Person whose timer runs (`--responsavel`). */
+  responsavel: string;
+  /** Brand of promoted tasks (`--marca`). */
+  marca: string;
+  /** Default project of promoted tasks (`--projeto`). */
+  projeto: string;
+  /** Owner prefixed to a bare firstmate repo name ("skills" -> "<org>/skills"). */
+  org: string;
+  /** The mdbase executable. */
+  bin: string;
+}
+
+const MDBASE_KEYS = ["root", "responsavel", "marca", "projeto", "org", "bin"] as const;
+type MdbaseKey = (typeof MDBASE_KEYS)[number];
 
 export interface ConfigOverrides {
   backend?: string;
@@ -40,11 +61,12 @@ interface TomlConfig {
     archive?: string;
     done_keep?: number;
   };
+  mdbase?: Partial<Record<MdbaseKey, string>>;
 }
 
 const DEFAULT_KEEP = 10;
 const PATH_CANDIDATES = ["backlog.md", "data/backlog.md"];
-type ConfigTable = "root" | "markdown" | "unsupported";
+type ConfigTable = "root" | "markdown" | "mdbase" | "unsupported";
 
 /**
  * Minimal TOML reader for the tiny config surface we need: a top-level
@@ -62,7 +84,9 @@ export function parseConfigToml(src: string): TomlConfig {
 
     const section = line.match(/^\[([^\]]+)\]$/);
     if (section) {
-      table = section[1].trim() === "markdown" ? "markdown" : "unsupported";
+      const name = section[1].trim();
+      table =
+        name === "markdown" || name === "mdbase" ? name : "unsupported";
       continue;
     }
 
@@ -83,6 +107,11 @@ export function parseConfigToml(src: string): TomlConfig {
 
     if (table === "root") {
       config.backend = requireTomlString(value, source);
+      continue;
+    }
+    if (table === "mdbase") {
+      config.mdbase ??= {};
+      config.mdbase[key as MdbaseKey] = requireTomlString(value, source);
       continue;
     }
     config.markdown ??= {};
@@ -131,6 +160,9 @@ function configKeySource(
     (key === "path" || key === "archive" || key === "done_keep")
   ) {
     return `markdown.${key}`;
+  }
+  if (table === "mdbase" && (MDBASE_KEYS as readonly string[]).includes(key)) {
+    return `mdbase.${key}`;
   }
   return undefined;
 }
@@ -241,8 +273,40 @@ export function resolveConfig(overrides: ConfigOverrides = {}): ResolvedConfig {
   );
 
   const config: ResolvedConfig = { backend, path, doneKeep };
+  if (backend === "mdbase") {
+    config.mdbase = resolveMdbase(projectToml.mdbase, homeToml.mdbase, home);
+  }
   if (archive) {
     config.archivePath = isAbsolute(archive) ? archive : resolve(cwd, archive);
   }
   return config;
+}
+
+function resolveMdbase(
+  project: TomlConfig["mdbase"],
+  homeTable: TomlConfig["mdbase"],
+  home: string,
+): MdbaseConfig {
+  const pick = (key: MdbaseKey): string | undefined =>
+    project?.[key] ?? homeTable?.[key];
+  const required = (key: MdbaseKey): string => {
+    const value = pick(key);
+    if (value === undefined || value === "") {
+      throw new AxiError(
+        `mdbase.${key} is required for the mdbase backend`,
+        "VALIDATION_ERROR",
+        [`Set \`[mdbase] ${key} = "..."\` in ~/.tasks-axi/config.toml`],
+      );
+    }
+    return value;
+  };
+  const root = required("root");
+  return {
+    root: root.startsWith("~/") ? join(home, root.slice(2)) : root,
+    responsavel: required("responsavel"),
+    marca: required("marca"),
+    projeto: required("projeto"),
+    org: required("org"),
+    bin: pick("bin") ?? "mdbase",
+  };
 }
