@@ -1,4 +1,5 @@
 import { MarkdownStore } from "./backends/markdown.js";
+import { MdbaseStore } from "./backends/mdbase.js";
 import { type ConfigOverrides, type ResolvedConfig, resolveConfig } from "./config.js";
 import { AxiError } from "./errors.js";
 import type { Store } from "./store.js";
@@ -21,11 +22,19 @@ export function resolveTasksContext(
 ): TasksContext {
   const config = resolveConfig(overrides);
 
+  if (config.backend === "mdbase" && config.mdbase) {
+    return {
+      store: new MdbaseStore(config.mdbase),
+      config,
+      ...(suggestionGlobals ? { suggestionGlobals } : {}),
+    };
+  }
+
   if (config.backend !== "markdown") {
     throw new AxiError(
-      `Unsupported backend "${config.backend}" — P1 ships the markdown backend only`,
+      `Unsupported backend "${config.backend}" — the backends are markdown and mdbase`,
       "UNSUPPORTED",
-      ['Set `backend = "markdown"` in .tasks.toml, or omit --backend'],
+      ['Set `backend = "markdown"` or `backend = "mdbase"` in .tasks.toml, or omit --backend'],
     );
   }
 
