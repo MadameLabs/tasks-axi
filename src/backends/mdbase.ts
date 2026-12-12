@@ -512,7 +512,8 @@ export class MdbaseStore implements Store {
   async remove(id: string): Promise<Task> {
     const rec = this.require(id);
     const task = this.toTask(rec);
-    this.tasks("stop", rec.path, "--status", "cancelado");
+    // Finished work stays concluido; only open work is cancelled.
+    if (task.state !== "done") this.tasks("stop", rec.path, "--status", "cancelado");
     // Detach the note from firstmate (it stays in the collection as a
     // cancelled task); written directly because the note can no longer be
     // found by its firstmate id afterwards.

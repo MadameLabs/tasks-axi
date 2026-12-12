@@ -338,3 +338,14 @@ describe("MdbaseStore review fixes", () => {
     expect(fake.records.get(pathOf("skills-o7"))?.body).toContain("Versão antiga.");
   });
 });
+
+describe("MdbaseStore remove of finished work", () => {
+  it("remove of a done item keeps it concluido", async () => {
+    await store.create({ id: "skills-z1", title: "Entregue", repo: "skills", state: "in_flight" });
+    await store.transition("skills-z1", "done");
+    await store.remove("skills-z1");
+    const rec = fake.records.get("13-engenharia/ops/items/madamelabs-skills/task-skills-z1.md");
+    expect(rec?.frontmatter.status).toBe("concluido");
+    expect(await store.get("skills-z1")).toBeNull();
+  });
+});
