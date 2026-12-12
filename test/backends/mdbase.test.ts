@@ -258,3 +258,83 @@ describe("MdbaseStore changes", () => {
     await expect(store.update("nada-z9", { title: "x" })).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 });
+
+describe("MdbaseStore review fixes", () => {
+  const pathOf = (id: string) => `13-engenharia/ops/items/madamelabs-skills/task-${id}.md`;
+
+  it("reopen of in_flight closes the timer so a later start is in_flight again", async () => {
+    await store.create({ id: "skills-o1", title: "Reabrir", repo: "skills", state: "in_flight" });
+    await store.transition("skills-o1", "queued");
+    expect(fake.records.get(pathOf("skills-o1"))?.timerOpen).toBe(false);
+    expect((await store.transition("skills-o1", "in_flight")).state).toBe("in_flight");
+  });
+
+  it("hold on an in_flight item keeps it in_flight and its timer running", async () => {
+    await store.create({ id: "skills-o2", title: "Rodando", repo: "skills", state: "in_flight" });
+    await store.update("skills-o2", { hold: { reason: "decisão", kind: "captain" } });
+    let task = await store.get("skills-o2");
+    expect(task?.state).toBe("in_flight");
+    expect(task?.hold?.reason).toBe("decisão");
+    expect(fake.records.get(pathOf("skills-o2"))?.timerOpen).toBe(true);
+    await store.update("skills-o2", { hold: null });
+    task = await store.get("skills-o2");
+    expect(task?.state).toBe("in_flight");
+    expect(task?.hold).toBeUndefined();
+  });
+
+  it("write_held on done is read again and retried once", async () => {
+    await store.create({ id: "skills-o3", title: "Fechar", repo: "skills", state: "in_flight" });
+    fake.held = 1;
+    expect((await store.transition("skills-o3", "done")).state).toBe("done");
+  });
+
+  it("write_held twice on a timer verb is CONFLICT", async () => {
+    await store.create({ id: "skills-o4", title: "Fechar", repo: "skills", state: "in_flight" });
+    const before = fake.calls.length;
+    fake.held = 0;
+    // body write succeeds; then the stop is held twice
+    const original = fake.runner;
+    let writes = 0;
+    const flaky = new MdbaseStore(
+      MDBASE_CONFIG,
+      new MdbaseCli(MDBASE_CONFIG, (args) => {
+        if (args[0] === "tasks" && args[1] === "stop" && writes < 2) {
+          writes += 1;
+          return { status: 1, stdout: '{"ok":false,"error":"write_held","message":"held"}', stderr: "" };
+        }
+        return original(args);
+      }),
+    );
+    expect(fake.calls.length).toBeGreaterThanOrEqual(before);
+    await expect(flaky.transition("skills-o4", "done")).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  it("remove then create of the same id reattaches the same note", async () => {
+    await store.create({ id: "skills-o5", title: "Ir e voltar", repo: "skills" });
+    await store.remove("skills-o5");
+    const again = await store.create({ id: "skills-o5", title: "Voltou", repo: "skills" });
+    expect(again).toMatchObject({ id: "skills-o5", title: "Voltou", state: "queued" });
+    expect([...fake.records.keys()].filter((p) => p.includes("skills-o5"))).toHaveLength(1);
+    expect(fake.records.get(pathOf("skills-o5"))?.frontmatter.firstmate_id).toBe("skills-o5");
+  });
+
+  it("create retried after a failed promote finishes the promotion", async () => {
+    fake.failNext = "promote";
+    await expect(
+      store.create({ id: "skills-o6", title: "Meio criado", repo: "skills" }),
+    ).rejects.toBeInstanceOf(AxiError);
+    const task = await store.create({ id: "skills-o6", title: "Meio criado", repo: "skills" });
+    expect(task.state).toBe("queued");
+    const rec = fake.records.get(pathOf("skills-o6"));
+    expect(rec?.frontmatter.tags).toContain("task");
+    expect(rec?.frontmatter.status).toBe("backlog");
+  });
+
+  it("archiveBody keeps the previous body", async () => {
+    await store.create({ id: "skills-o7", title: "Arquivo", repo: "skills", body: "Versão antiga." });
+    const result = await store.update("skills-o7", { body: "Versão nova.", archiveBody: true });
+    expect(result.changed.sort()).toEqual(["archive", "body"]);
+    expect((await store.get("skills-o7"))?.body).toBe("Versão nova.");
+    expect(fake.records.get(pathOf("skills-o7"))?.body).toContain("Versão antiga.");
+  });
+});

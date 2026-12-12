@@ -28,6 +28,10 @@ export class FakeMdbase {
   readonly calls: string[][] = [];
   /** Answer this many upcoming `update` calls with a revision conflict. */
   conflicts = 0;
+  /** Answer this many upcoming writes (`update` or `tasks ...`) with write_held. */
+  held = 0;
+  /** Fail the next call to this `tasks` verb once (for example "promote"). */
+  failNext: string | undefined;
   private counter = 0;
 
   readonly runner: MdbaseRunner = (args) => {
@@ -102,6 +106,10 @@ export class FakeMdbase {
     }
     if (cmd === "update") {
       const rec = this.record(args[1]);
+      if (this.held > 0) {
+        this.held -= 1;
+        return { error: { code: "write_held", message: "held", reason: "held" } };
+      }
       const expected = this.flag(args, "--if-revision");
       if (this.conflicts > 0) {
         this.conflicts -= 1;
@@ -133,14 +141,25 @@ export class FakeMdbase {
     if (cmd === "tasks") {
       const path = args[2];
       const rec = this.record(path);
+      if (this.failNext === sub) {
+        this.failNext = undefined;
+        return { ok: false, error: "daemon_gone", message: "connection reset" };
+      }
+      if (this.held > 0) {
+        this.held -= 1;
+        return { ok: false, error: "write_held", message: "held" };
+      }
       if (sub === "promote") {
         const tags = rec.frontmatter.tags as string[];
         if (!tags.includes("task")) tags.push("task");
         rec.frontmatter.status = "backlog";
         rec.frontmatter.projects = [`[[${this.flag(args, "--projeto")}]]`];
       } else if (sub === "start") {
-        rec.timerOpen = true;
-        rec.frontmatter.status = "em-andamento";
+        // Like the real timer: a person with an open entry is left as is.
+        if (!rec.timerOpen) {
+          rec.timerOpen = true;
+          rec.frontmatter.status = "em-andamento";
+        }
       } else if (sub === "stop") {
         rec.timerOpen = false;
         rec.frontmatter.status = this.flag(args, "--status");
