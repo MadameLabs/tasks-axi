@@ -10,6 +10,8 @@ export type ErrorCode =
   | "LOCKED"
   | "CONFLICT"
   | "UNSUPPORTED"
+  | "BACKEND_UNAVAILABLE"
+  | "BACKEND_ERROR"
   | "UNKNOWN";
 
 export { AxiError, exitCodeForError };
